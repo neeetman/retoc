@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    io::{BufReader, Cursor},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,7 +13,7 @@ use crate::{
     Config, EIoChunkType, EIoStoreTocVersion, FIoChunkHash, FIoChunkId, FPackageId, Toc,
     chunk_id::FIoChunkIdRaw,
     container_header::{EIoContainerHeaderVersion, FIoContainerHeader, StoreEntry},
-    file_pool::FilePool,
+    file_pool::{FilePool, PooledFileHandle},
     script_objects::ZenScriptObjects,
     ser::*,
 };
@@ -305,12 +305,22 @@ impl IoStoreTrait for IoStoreBackend {
     }
 }
 
+pub(crate) fn ucas_partition_path(toc_path: &Path, partition_index: u32) -> PathBuf {
+    if partition_index == 0 {
+        toc_path.with_extension("ucas")
+    } else {
+        let stem = toc_path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = format!("{stem}_s{partition_index}.ucas");
+        toc_path.with_file_name(name)
+    }
+}
+
 pub struct IoStoreContainer {
     name: String,
     #[allow(unused)]
     path: PathBuf,
     toc: Toc,
-    cas: FilePool,
+    cas_partitions: Vec<FilePool>,
 
     container_header: Option<FIoContainerHeader>,
 }
@@ -318,13 +328,22 @@ impl IoStoreContainer {
     pub fn open<P: AsRef<Path>>(toc_path: P, config: Arc<Config>) -> Result<Self> {
         let path = toc_path.as_ref().to_path_buf();
         let toc: Toc = BufReader::new(fs::File::open(&path)?).de_ctx(config.clone())?;
-        let cas = FilePool::new(path.with_extension("ucas"), rayon::max_num_threads())?;
+        let partition_count = toc.partition_count.max(1);
+        let max_handles = rayon::max_num_threads();
+        let mut cas_partitions = Vec::with_capacity(partition_count as usize);
+        for i in 0..partition_count {
+            let cas_path = ucas_partition_path(&path, i);
+            let pool = FilePool::new(&cas_path, max_handles).with_context(|| {
+                format!("Failed to open container partition {i} of {partition_count} ({}) for {}", cas_path.display(), path.display())
+            })?;
+            cas_partitions.push(pool);
+        }
 
         let mut container = Self {
             name: path.file_stem().context("failed to get container name")?.to_string_lossy().into(),
             path,
             toc,
-            cas,
+            cas_partitions,
 
             container_header: None,
         };
@@ -382,8 +401,27 @@ impl IoStoreTrait for IoStoreContainer {
     fn read(&self, chunk_id: FIoChunkId) -> Result<Vec<u8>> {
         let chunk_id = chunk_id.with_version(self.toc.version);
         let index = *self.toc.chunk_id_map.get(&chunk_id).with_context(|| format!("container {:?} does not contain {:?}", self.name, chunk_id))?;
-        let mut file_lock = self.cas.acquire()?;
-        self.toc.read(&mut file_lock.file(), index).with_context(|| format!("Failed to read chunk {chunk_id:?}"))
+        let mut current: Option<(usize, PooledFileHandle)> = None;
+        self.toc
+            .read_partitioned(index, |partition_index, partition_offset, buf| {
+                if current.as_ref().is_none_or(|(idx, _)| *idx != partition_index) {
+                    current = None;
+                    let pool = self.cas_partitions.get(partition_index).with_context(|| {
+                        format!(
+                            "container {:?} missing partition {partition_index} (have {})",
+                            self.name,
+                            self.cas_partitions.len()
+                        )
+                    })?;
+                    let handle = pool.acquire()?;
+                    current = Some((partition_index, handle));
+                }
+                let file = current.as_mut().unwrap().1.file();
+                file.seek(SeekFrom::Start(partition_offset))?;
+                file.read_exact(buf)?;
+                Ok(())
+            })
+            .with_context(|| format!("Failed to read chunk {chunk_id:?}"))
     }
     fn read_raw(&self, chunk_id_raw: FIoChunkIdRaw) -> Result<Vec<u8>> {
         self.read(FIoChunkId::from_raw(chunk_id_raw, self.toc.version))
@@ -489,5 +527,167 @@ mod test {
                 "pakchunk0-Windows",
             ]
         );
+    }
+
+    #[test]
+    fn test_ucas_partition_path() {
+        let toc = Path::new("/paks/ProjectPBZ-Windows.utoc");
+        assert_eq!(ucas_partition_path(toc, 0), PathBuf::from("/paks/ProjectPBZ-Windows.ucas"));
+        assert_eq!(ucas_partition_path(toc, 1), PathBuf::from("/paks/ProjectPBZ-Windows_s1.ucas"));
+        assert_eq!(ucas_partition_path(toc, 65), PathBuf::from("/paks/ProjectPBZ-Windows_s65.ucas"));
+    }
+
+    #[test]
+    fn test_multi_partition_ucas_read_plain_and_encrypted() {
+        use crate::{
+            EIoContainerFlags, FIoContainerId, FIoOffsetAndLength, FIoStoreTocCompressedBlockEntry,
+            FIoStoreTocEntryMeta, FIoStoreTocEntryMetaFlags, FIoStoreTocHeader, FGuid,
+        };
+        use aes::{
+            Aes256,
+            cipher::{BlockEncrypt, KeyInit},
+        };
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn build_partitioned_fixture(dir: &Path, stem: &str, encrypt: bool) -> (PathBuf, Arc<Config>, Vec<(FIoChunkId, Vec<u8>)>) {
+            const BLOCK_SIZE: u32 = 256;
+            const PARTITION_SIZE: u64 = 4096;
+            const PARTITION_COUNT: u32 = 3;
+
+            let mut part_bufs = vec![vec![0u8; PARTITION_SIZE as usize]; PARTITION_COUNT as usize];
+            let mut key_bytes = [0u8; 32];
+            for (i, b) in key_bytes.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(7).wrapping_add(0x31);
+            }
+            let cipher = Aes256::new((&key_bytes).into());
+
+            let chunk0_data: Vec<u8> = (0..180u32).map(|i| (i.wrapping_mul(13) ^ 0x5A) as u8).collect();
+            let chunk1_data: Vec<u8> = (0..512u32).map(|i| (i.wrapping_mul(29) ^ 0xA5) as u8).collect();
+            let chunk2_data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(17) ^ 0x3C) as u8).collect();
+
+            let chunks = vec![
+                (FIoChunkId::create(100, 0, EIoChunkType::BulkData), chunk0_data),
+                (FIoChunkId::create(200, 0, EIoChunkType::BulkData), chunk1_data),
+                (FIoChunkId::create(300, 0, EIoChunkType::BulkData), chunk2_data),
+            ];
+
+            // chunk0 (180 B): partition 0 @ 0x100
+            // chunk1 (512 B = 2 x 256 B): block 0 on partition 1 @ 0xE00, block 1 on partition 2 @ 0x000
+            // chunk2 (300 B = 256 + 44 B): partition 2 @ 0xD00 (end of last partition)
+            let block_placements: Vec<Vec<u64>> = vec![
+                vec![0x100],
+                vec![PARTITION_SIZE + 0xE00, 2 * PARTITION_SIZE],
+                vec![2 * PARTITION_SIZE + 0xD00, 2 * PARTITION_SIZE + 0xE00],
+            ];
+
+            let mut offset_lengths = Vec::new();
+            let mut compression_blocks = Vec::new();
+            let mut metas = Vec::new();
+            let mut logical_offset = 0u64;
+
+            for ((_, data), placements) in chunks.iter().zip(block_placements.iter()) {
+                let mut ol = FIoOffsetAndLength::default();
+                ol.set_offset(logical_offset);
+                ol.set_length(data.len() as u64);
+                offset_lengths.push(ol);
+
+                let num_blocks = ((data.len() as u64 + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64) as usize;
+                assert_eq!(num_blocks, placements.len());
+                for b in 0..num_blocks {
+                    let start = b * BLOCK_SIZE as usize;
+                    let end = (start + BLOCK_SIZE as usize).min(data.len());
+                    let raw = &data[start..end];
+                    let aligned_len = (raw.len() + 15) & !15;
+                    let mut disk_bytes = vec![0u8; aligned_len];
+                    disk_bytes[..raw.len()].copy_from_slice(raw);
+                    if encrypt {
+                        for blk in disk_bytes.chunks_mut(16) {
+                            cipher.encrypt_block(blk.into());
+                        }
+                    }
+                    let disk_off = placements[b];
+                    let p_idx = (disk_off / PARTITION_SIZE) as usize;
+                    let p_off = (disk_off % PARTITION_SIZE) as usize;
+                    part_bufs[p_idx][p_off..p_off + disk_bytes.len()].copy_from_slice(&disk_bytes);
+
+                    let mut entry = FIoStoreTocCompressedBlockEntry::default();
+                    entry.set_offset(disk_off);
+                    entry.set_compressed_size(raw.len() as u32);
+                    entry.set_uncompressed_size(raw.len() as u32);
+                    entry.set_compression_method_index(0);
+                    compression_blocks.push(entry);
+                }
+
+                metas.push(FIoStoreTocEntryMeta {
+                    chunk_hash: FIoChunkHash([0; 32]),
+                    flags: FIoStoreTocEntryMetaFlags::empty(),
+                });
+                logical_offset += ((data.len() as u64 + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+            }
+
+            let toc_path = dir.join(format!("{stem}.utoc"));
+            for (i, buf) in part_bufs.iter().enumerate() {
+                fs::write(ucas_partition_path(&toc_path, i as u32), buf).unwrap();
+            }
+
+            let header = FIoStoreTocHeader {
+                toc_magic: FIoStoreTocHeader::MAGIC,
+                version: EIoStoreTocVersion::ReplaceIoChunkHashWithIoHash,
+                reserved0: 0,
+                reserved1: 0,
+                toc_header_size: std::mem::size_of::<FIoStoreTocHeader>() as u32,
+                toc_entry_count: chunks.len() as u32,
+                toc_compressed_block_entry_count: compression_blocks.len() as u32,
+                toc_compressed_block_entry_size: std::mem::size_of::<FIoStoreTocCompressedBlockEntry>() as u32,
+                compression_method_name_count: 0,
+                compression_method_name_length: 32,
+                compression_block_size: BLOCK_SIZE,
+                directory_index_size: 0,
+                partition_count: PARTITION_COUNT,
+                container_id: FIoContainerId(0x1234),
+                encryption_key_guid: FGuid::default(),
+                container_flags: if encrypt { EIoContainerFlags::Encrypted } else { EIoContainerFlags::empty() },
+                reserved3: 0,
+                reserved4: 0,
+                toc_chunk_perfect_hash_seeds_count: 0,
+                partition_size: PARTITION_SIZE,
+                toc_chunks_without_perfect_hash_count: 0,
+                reserved7: 0,
+                reserved8: [0; 5],
+            };
+
+            let mut out = fs::File::create(&toc_path).unwrap();
+            out.ser(&header).unwrap();
+            let ids: Vec<FIoChunkId> = chunks.iter().map(|(id, _)| id.with_version(header.version)).collect();
+            out.ser_no_length(&ids).unwrap();
+            out.ser_no_length(&offset_lengths).unwrap();
+            out.ser_no_length(&compression_blocks).unwrap();
+            for meta in &metas {
+                out.ser(meta).unwrap();
+            }
+            out.flush().unwrap();
+
+            let mut config = Config::default();
+            if encrypt {
+                config.aes_keys.insert(FGuid::default(), crate::AesKey(aes::Aes256::new((&key_bytes).into())));
+            }
+            (toc_path, Arc::new(config), chunks)
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("retoc_multipart_test_{}_{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        for (stem, encrypt) in [("plain", false), ("enc", true)] {
+            let (toc_path, config, chunks) = build_partitioned_fixture(&dir, stem, encrypt);
+            let container = IoStoreContainer::open(&toc_path, config).unwrap();
+            for (id, expected) in chunks {
+                let got = container.read(id).unwrap();
+                assert_eq!(got, expected, "mismatch for chunk {id:?} (encrypt={encrypt})");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
