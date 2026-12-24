@@ -637,10 +637,36 @@ impl Toc {
     fn get_chunk_id_entry_index(&self, chunk_id: FIoChunkId) -> Result<u32> {
         self.chunk_id_map.get(&chunk_id).copied().with_context(|| "container does not contain entry for {chunk_id}")
     }
-    pub fn read<C: Read + Seek>(&self, cas_stream: &mut C, toc_entry_index: u32) -> Result<Vec<u8>> {
+    fn block_partition_location(&self, disk_offset: u64) -> Result<(usize, u64)> {
+        if self.partition_count <= 1 || self.partition_size == u64::MAX {
+            return Ok((0, disk_offset));
+        }
+        if self.partition_size == 0 {
+            bail!("container declares {} partitions but partition_size is 0", self.partition_count);
+        }
+        let partition_index = (disk_offset / self.partition_size) as usize;
+        let partition_offset = disk_offset % self.partition_size;
+        if partition_index >= self.partition_count as usize {
+            bail!(
+                "compression block offset {} resolves to partition {} (partition_size {}), outside partition_count {}",
+                disk_offset,
+                partition_index,
+                self.partition_size,
+                self.partition_count
+            );
+        }
+        Ok((partition_index, partition_offset))
+    }
+    pub fn read_partitioned<F>(&self, toc_entry_index: u32, mut read_at: F) -> Result<Vec<u8>>
+    where
+        F: FnMut(usize, u64, &mut [u8]) -> Result<()>,
+    {
         let offset_and_length = &self.chunk_offset_lengths[toc_entry_index as usize];
         let offset = offset_and_length.get_offset();
         let size = offset_and_length.get_length();
+        if size == 0 {
+            return Ok(Vec::new());
+        }
 
         let compression_block_size = self.compression_block_size;
         let first_block_index = (offset / compression_block_size as u64) as usize;
@@ -668,8 +694,7 @@ impl Toc {
             //eprintln!("{block:#?}");
 
             let out = &mut data[cur..];
-
-            cas_stream.seek(SeekFrom::Start(block.get_offset()))?;
+            let (partition_index, partition_offset) = self.block_partition_location(block.get_offset())?;
 
             let compression_method_index = block.get_compression_method_index() as usize;
             let compression_method = if compression_method_index == 0 { None } else { Some(self.compression_methods[compression_method_index - 1]) };
@@ -677,18 +702,18 @@ impl Toc {
                 None => {
                     if let Some(key) = aes_key {
                         let out = &mut out[..align_usize(uncompressed_size, 16)];
-                        cas_stream.read_exact(out)?;
+                        read_at(partition_index, partition_offset, out)?;
                         for block in out.chunks_mut(16) {
                             key.0.decrypt_block(block.into());
                         }
                     } else {
-                        cas_stream.read_exact(&mut out[..uncompressed_size])?;
+                        read_at(partition_index, partition_offset, &mut out[..uncompressed_size])?;
                     }
                 }
                 Some(method) => {
                     let tmp = if let Some(key) = aes_key {
                         let tmp = &mut buffer[..align_usize(compressed_size, 16)];
-                        cas_stream.read_exact(tmp)?;
+                        read_at(partition_index, partition_offset, tmp)?;
 
                         for block in tmp.chunks_mut(16) {
                             key.0.decrypt_block(block.into());
@@ -696,7 +721,7 @@ impl Toc {
                         &tmp[..compressed_size]
                     } else {
                         let tmp = &mut buffer[..compressed_size];
-                        cas_stream.read_exact(tmp)?;
+                        read_at(partition_index, partition_offset, tmp)?;
                         tmp
                     };
                     decompress(method, tmp, &mut out[..uncompressed_size])?;
@@ -707,6 +732,16 @@ impl Toc {
 
         data.truncate(size as usize);
         Ok(data)
+    }
+    pub fn read<C: Read + Seek>(&self, cas_stream: &mut C, toc_entry_index: u32) -> Result<Vec<u8>> {
+        self.read_partitioned(toc_entry_index, |partition_index, partition_offset, buf| {
+            if partition_index != 0 {
+                bail!("chunk block resides in partition {partition_index} (partition_count {}); use read_partitioned for multi-partition .ucas containers", self.partition_count);
+            }
+            cas_stream.seek(SeekFrom::Start(partition_offset))?;
+            cas_stream.read_exact(buf)?;
+            Ok(())
+        })
     }
 }
 
